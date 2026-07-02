@@ -197,6 +197,70 @@ class TestExplicitContextWinsOverAmbient:
 
 
 # ---------------------------------------------------------------------------
+# Robust nesting for a Turn's children too: a child built inside ``with turn:``
+# but entered after the Turn exits still nests under the Turn instead of
+# becoming a detached root span. Same mechanism as SubAgent, on ``_SpanBase``.
+# ---------------------------------------------------------------------------
+
+
+class TestTurnExplicitContextWinsOverAmbient:
+    """A Turn is usually used entirely within its own ``with`` block, but if a
+    child is created in-block and entered out-of-block (queue worker, callback),
+    the ambient OTel context has drifted back to the Conversation — which has no
+    span — so pre-fix the child became a detached root span in its own trace.
+    """
+
+    def test_llm_created_after_turn_exits_still_nests_under_turn(
+        self, otel_spans: InMemorySpanExporter
+    ) -> None:
+        with Conversation(conversation_id="s"):
+            turn = Turn(agent_name="bot")
+            with turn:
+                llm = turn.llm(model="gpt-4o")  # constructed here, not entered
+            # Turn has exited; ambient OTel context is back to the Conversation.
+            with llm:
+                pass
+
+        spans = otel_spans.get_finished_spans()
+        turn_span = _by_prefix(spans, "invoke_agent bot")
+        llm_span = _by_prefix(spans, "chat")
+        assert llm_span.parent is not None
+        assert llm_span.parent.span_id == turn_span.context.span_id
+
+    def test_tool_created_after_turn_exits_still_nests_under_turn(
+        self, otel_spans: InMemorySpanExporter
+    ) -> None:
+        with Conversation(conversation_id="s"):
+            turn = Turn(agent_name="bot")
+            with turn:
+                tool = turn.tool(name="web_search", tool_call_id="tc-1")
+            with tool:
+                pass
+
+        spans = otel_spans.get_finished_spans()
+        turn_span = _by_prefix(spans, "invoke_agent bot")
+        tool_span = _by_prefix(spans, "execute_tool")
+        assert tool_span.parent is not None
+        assert tool_span.parent.span_id == turn_span.context.span_id
+
+    def test_subagent_created_after_turn_exits_still_nests_under_turn(
+        self, otel_spans: InMemorySpanExporter
+    ) -> None:
+        with Conversation(conversation_id="s"):
+            turn = Turn(agent_name="bot")
+            with turn:
+                sa = turn.subagent(name="researcher")
+            with sa:
+                pass
+
+        spans = otel_spans.get_finished_spans()
+        turn_span = _by_prefix(spans, "invoke_agent bot")
+        sa_span = _by_agent_name(spans, "researcher")
+        assert sa_span.parent is not None
+        assert sa_span.parent.span_id == turn_span.context.span_id
+
+
+# ---------------------------------------------------------------------------
 # Backwards-compat: SubAgent constructed standalone (no parent SubAgent)
 # behaves the same as before — ambient context picks up parent.
 # ---------------------------------------------------------------------------

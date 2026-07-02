@@ -143,10 +143,28 @@ class _SpanBase(BaseModel):
 
     _otel_span: _OTelSpan | None = PrivateAttr(default=None)
     _otel_token: _OTelToken | None = PrivateAttr(default=None)
-    # Explicit OTel parent context, set by ``SubAgent.llm/tool/subagent`` on
-    # children it creates so they nest under the SubAgent's span regardless of
-    # what's on the ambient OTel context stack at ``__enter__`` time.
+    # Explicit OTel parent context, set by a parent span's ``llm``/``tool``/
+    # ``subagent`` factories (see ``_thread_otel_context``) on the children they
+    # create so those children nest under the parent's span regardless of what's
+    # on the ambient OTel context stack at ``__enter__`` time.
     _parent_otel_context: _OTelContext | None = PrivateAttr(default=None)
+    # OTel context with this span as current, captured in ``_start_otel_span``.
+    # Threaded onto children (via ``_thread_otel_context``) so a child built
+    # inside ``with self:`` but entered after ``self`` exited (queue worker,
+    # callback, parallel fan-out) still nests under this span instead of the
+    # drifted ambient context. ``None`` until the span starts, so children
+    # created before then fall back to ambient (the bare ``LLM()`` path).
+    _own_otel_context: _OTelContext | None = PrivateAttr(default=None)
+
+    def _thread_otel_context(self, child: _SpanBase) -> None:
+        """Pin ``child``'s OTel parent to this span.
+
+        No-op until this span has been started (``_own_otel_context`` is set in
+        ``_start_otel_span``); children created before then fall back to the
+        ambient OTel context, matching the bare ``LLM()`` / ``Tool()`` path.
+        """
+        if self._own_otel_context is not None:
+            child._parent_otel_context = self._own_otel_context
 
     def _start_otel_span(
         self,
@@ -177,9 +195,11 @@ class _SpanBase(BaseModel):
         elif new_trace:
             kwargs["context"] = Context()
         self._otel_span = tracer.start_span(name, **kwargs)
-        self._otel_token = otel_context.attach(
-            otel_trace.set_span_in_context(self._otel_span)
-        )
+        # Context with this span as current: attached below so in-block children
+        # inherit it via ambient, and stashed on ``_own_otel_context`` so
+        # out-of-block children can be pinned to it explicitly.
+        self._own_otel_context = otel_trace.set_span_in_context(self._otel_span)
+        self._otel_token = otel_context.attach(self._own_otel_context)
         # Stamp the active conversation's attributes on every span. Read from the
         # conversation contextvar (not OTel context) so they reach the root turn
         # span too, which starts in a fresh OTel Context to force a new trace.
@@ -756,34 +776,6 @@ class SubAgent(_SpanBase):
     ended_at: datetime | None = None
 
     _ended: bool = PrivateAttr(default=False)
-    # OTel context captured at ``__enter__`` time (parent context with this
-    # SubAgent's span as current). Threaded to child LLM/Tool/SubAgent spans
-    # so they nest under this SubAgent even if the ambient OTel context has
-    # since drifted (e.g. caller never entered ``with sub:`` or exited it
-    # before creating the child).
-    #
-    # Scoped to SubAgent (not Turn) on purpose. The drift-prone pattern —
-    # build a child handle, then enter it *outside* the ``with`` block (queue
-    # worker, callback, parallel sub-agent fan-out) — is a sub-agent concern:
-    # fanning work out to other execution contexts is what sub-agents are for,
-    # and OTel's ambient context is thread-local, so it's empty/stale by the
-    # time that dispatched child runs. A Turn is the trace root and is
-    # effectively always used within its own ``with`` block, so its children
-    # pick up the correct ambient context at ``__enter__``. The mechanism
-    # lives on ``_SpanBase`` (via ``_parent_otel_context``), so if a Turn ever
-    # needs to hand a child to out-of-block code, lift this capture and
-    # ``_thread_otel_context`` onto Turn too — no base-class change required.
-    _own_otel_context: _OTelContext | None = PrivateAttr(default=None)
-
-    def _thread_otel_context(self, child: _SpanBase) -> None:
-        """Pin ``child``'s OTel parent to this SubAgent's span.
-
-        No-op until this SubAgent has been entered (``_own_otel_context`` is
-        set at ``__enter__``); children created before then fall back to the
-        ambient OTel context, matching the bare ``LLM()`` / ``Tool()`` path.
-        """
-        if self._own_otel_context is not None:
-            child._parent_otel_context = self._own_otel_context
 
     def llm(
         self,
@@ -919,8 +911,6 @@ class SubAgent(_SpanBase):
             self.started_at = datetime.now(timezone.utc)
         start_ns = int(self.started_at.timestamp() * 1_000_000_000)
         self._start_otel_span(f"invoke_agent {self.name}", start_time_ns=start_ns)
-        if _OTEL_AVAILABLE and self._otel_span is not None:
-            self._own_otel_context = otel_trace.set_span_in_context(self._otel_span)
         return self
 
     def __exit__(
@@ -974,13 +964,10 @@ class Turn(_SpanBase):
         self.messages.append(Message(role="user", content=content))
         return self
 
-    # These factories deliberately do NOT pin children to an explicitly
-    # captured context the way ``SubAgent.llm/tool/subagent`` do; children
-    # rely on ambient OTel context. A Turn is the trace root and is
-    # effectively always used inside its own ``with`` block, so ambient is
-    # correct at the child's ``__enter__``. See ``SubAgent._own_otel_context``
-    # for the out-of-block dispatch case that motivates explicit capture and
-    # for when it would be worth lifting that mechanism up to Turn.
+    # Like ``SubAgent``, pin children to this turn's captured OTel context (via
+    # ``_thread_otel_context``) so a child built inside ``with turn:`` but
+    # entered after the turn exits still nests under it rather than becoming a
+    # detached root span. No-op until the turn is entered. See ``_SpanBase``.
     def llm(
         self,
         *,
@@ -998,12 +985,15 @@ class Turn(_SpanBase):
             provider_name=provider_name,
             system_instructions=system_instructions or [],
         )
+        self._thread_otel_context(llm)
         llm._token = _current_llm.set(llm)
         return llm
 
     def tool(self, *, name: str, arguments: str = "", tool_call_id: str = "") -> Tool:
         """Start a tool execution (execute_tool span, child of this turn)."""
-        return Tool(name=name, arguments=arguments, tool_call_id=tool_call_id)
+        tool = Tool(name=name, arguments=arguments, tool_call_id=tool_call_id)
+        self._thread_otel_context(tool)
+        return tool
 
     def subagent(
         self,
@@ -1013,11 +1003,13 @@ class Turn(_SpanBase):
         system_instructions: list[str] | None = None,
     ) -> SubAgent:
         """Start a sub-agent invocation (nested invoke_agent span, same trace)."""
-        return SubAgent(
+        sub = SubAgent(
             name=name,
             model=model or self.model,
             system_instructions=system_instructions or [],
         )
+        self._thread_otel_context(sub)
+        return sub
 
     def record(
         self,
